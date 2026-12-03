@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101827">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="iPhone Bridge">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" href="./icon.svg">
+  <title>iPhone Bridge</title>
+  <style>
+    :root { color-scheme: dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin:0; background:#101827; color:#f5f7fb; padding:env(safe-area-inset-top) 16px env(safe-area-inset-bottom); }
+    main { max-width:560px; margin:0 auto; padding:24px 0 40px; }
+    h1 { font-size:28px; margin:0 0 6px; }
+    .sub,.muted { color:#aab6c8; font-size:14px; line-height:1.45; }
+    .card { background:#1b2739; border:1px solid #334258; border-radius:18px; padding:18px; margin-top:16px; }
+    label { display:block; font-size:13px; color:#c5cfdd; margin:12px 0 7px; }
+    input,select { width:100%; min-height:48px; border-radius:11px; border:1px solid #52627a; background:#101827; color:white; padding:12px; font-size:16px; }
+    button { border:0; border-radius:12px; min-height:48px; padding:12px 16px; font-size:16px; font-weight:650; color:white; background:#2878e8; width:100%; margin-top:12px; }
+    button.secondary { background:#34445c; }
+    button.danger { background:#a93646; }
+    button:disabled { opacity:.45; }
+    .status { padding:11px 12px; border-radius:10px; background:#101827; color:#c9d7e9; font-size:14px; overflow-wrap:anywhere; }
+    .hidden { display:none !important; }
+    .request { font-size:22px; font-weight:700; overflow-wrap:anywhere; margin:10px 0; }
+    .row { display:flex; gap:10px; }
+    .row button { flex:1; }
+    .pill { display:inline-block; padding:5px 9px; border-radius:99px; background:#293d57; color:#cfe2ff; font-size:12px; }
+    footer { margin-top:18px; color:#91a0b5; font-size:12px; line-height:1.5; }
+    a { color:#9cc5ff; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>iPhone Bridge</h1>
+  <div class="sub">Send a call request from one iPhone to the SIM iPhone.</div>
+
+  <section class="card" id="setup">
+    <span class="pill">One-time setup</span>
+    <p class="muted">Connect this web app to your own Supabase project. Do not share your project keys publicly beyond the browser anon/publishable key.</p>
+    <label for="supabaseUrl">Supabase Project URL</label>
+    <input id="supabaseUrl" type="url" placeholder="https://YOUR-PROJECT.supabase.co" autocomplete="off">
+    <label for="supabaseKey">Supabase anon / publishable key</label>
+    <input id="supabaseKey" type="password" placeholder="Paste public anon/publishable key" autocomplete="off">
+    <label for="room">Private room code (same on both phones)</label>
+    <input id="room" type="text" placeholder="Choose a hard-to-guess code" autocomplete="off">
+    <button id="saveConfig">Save settings on this iPhone</button>
+    <p class="muted">Repeat this setup on the other iPhone using the same URL, key, and room code.</p>
+  </section>
+
+  <section class="card">
+    <label for="role">This iPhone's role</label>
+    <select id="role">
+      <option value="remote">Remote Client — send a call request</option>
+      <option value="host">SIM Host — receive and approve requests</option>
+    </select>
+    <button id="connect">Connect</button>
+    <button id="disconnect" class="secondary">Disconnect</button>
+    <div class="status" id="status" style="margin-top:12px">Not connected</div>
+  </section>
+
+  <section class="card" id="remotePanel">
+    <h2>Request a call</h2>
+    <label for="phone">Phone number</label>
+    <input id="phone" type="tel" inputmode="tel" placeholder="+1 555 123 4567" autocomplete="tel">
+    <button id="send" disabled>Send request to SIM Host</button>
+  </section>
+
+  <section class="card hidden" id="hostPanel">
+    <h2>Incoming request</h2>
+    <div class="muted" id="incomingInfo">No pending request.</div>
+    <div class="request" id="incomingNumber"></div>
+    <button id="approve" class="hidden">Approve and open Phone</button>
+    <button id="reject" class="danger hidden">Reject request</button>
+  </section>
+
+  <section class="card">
+    <h3>Important limitations</h3>
+    <p class="muted">This app relays only a phone-number request. On the SIM Host iPhone, tapping Approve opens the Phone app with the number. You must confirm/place the call there. iOS does not allow this web app to remotely control another iPhone's SIM, place calls silently, or relay normal cellular-call audio.</p>
+    <p class="muted">Keep both phones online. For privacy, use a unique room code and never put private credentials in this page.</p>
+  </section>
+  <footer>Prototype • Requests are stored in your Supabase database. Configure the SQL and access policies from README before connecting.</footer>
+</main>
+
+<script type="module">
+import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
+
+const $ = id => document.getElementById(id);
+let supabase = null, channel = null, connected = false, config = null, pending = null;
+
+function setStatus(message) { $("status").textContent = message; }
+function cleanNumber(value) {
+  const v = value.trim().replace(/[^\d+]/g, "");
+  if ((v.match(/\+/g) || []).length > 1 || (v.includes("+") && !v.startsWith("+"))) return "";
+  const digits = v.replace(/\D/g, "");
+  return digits.length >= 5 && digits.length <= 20 ? v : "";
+}
+function applyRole() {
+  const host = $("role").value === "host";
+  $("remotePanel").classList.toggle("hidden", host);
+  $("hostPanel").classList.toggle("hidden", !host);
+}
+$("role").addEventListener("change", applyRole);
+applyRole();
+
+const saved = localStorage.getItem("ib_config");
+if (saved) {
+  try {
+    config = JSON.parse(saved);
+    $("supabaseUrl").value = config.url || "";
+    $("supabaseKey").value = config.key || "";
+    $("room").value = config.room || "";
+  } catch {}
+}
+
+$("saveConfig").addEventListener("click", () => {
+  const url = $("supabaseUrl").value.trim().replace(/\/+$/, "");
+  const key = $("supabaseKey").value.trim();
+  const room = $("room").value.trim();
+  if (!/^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(url) || !key || room.length < 12) {
+    alert("Enter a valid Supabase URL, public anon/publishable key, and a room code of at least 12 characters.");
+    return;
+  }
+  config = { url, key, room };
+  localStorage.setItem("ib_config", JSON.stringify(config));
+  setStatus("Settings saved on this iPhone. Repeat on the other iPhone.");
+});
+
+$("connect").addEventListener("click", async () => {
+  if (!config) {
+    alert("Save your Supabase settings first.");
+    return;
+  }
+  try {
+    supabase = createClient(config.url, config.key);
+    if (channel) await supabase.removeChannel(channel);
+    channel = supabase.channel("ib-room-" + config.room, {
+      config: { broadcast: { self: false } }
+    });
+    channel
+      .on("broadcast", { event: "call_request" }, ({ payload }) => {
+        if ($("role").value !== "host") return;
+        const number = cleanNumber(String(payload?.number || ""));
+        if (!number) return;
+        pending = number;
+        $("incomingInfo").textContent = "Call request received. Review the number before proceeding.";
+        $("incomingNumber").textContent = number;
+        $("approve").classList.remove("hidden");
+        $("reject").classList.remove("hidden");
+        setStatus("Incoming call request received.");
+      })
+      .subscribe((state) => {
+        if (state === "SUBSCRIBED") {
+          connected = true;
+          $("send").disabled = false;
+          setStatus("Connected to your private room.");
+        } else if (state === "CHANNEL_ERROR" || state === "TIMED_OUT") {
+          connected = false;
+          $("send").disabled = true;
+          setStatus("Connection error. Check Supabase setup and internet.");
+        } else {
+          setStatus("Connection: " + state);
+        }
+      });
+  } catch (e) {
+    setStatus("Could not connect: " + e.message);
+  }
+});
+
+$("disconnect").addEventListener("click", async () => {
+  if (supabase && channel) await supabase.removeChannel(channel);
+  channel = null; connected = false; pending = null;
+  $("send").disabled = true;
+  $("approve").classList.add("hidden");
+  $("reject").classList.add("hidden");
+  $("incomingInfo").textContent = "No pending request.";
+  $("incomingNumber").textContent = "";
+  setStatus("Disconnected");
+});
+
+$("send").addEventListener("click", async () => {
+  const number = cleanNumber($("phone").value);
+  if (!number) { alert("Enter a valid phone number, including country code if needed."); return; }
+  if (!connected || !channel) { alert("Connect first."); return; }
+  $("send").disabled = true;
+  const { error } = await channel.send({
+    type: "broadcast",
+    event: "call_request",
+    payload: { number, sentAt: new Date().toISOString() }
+  });
+  $("send").disabled = false;
+  setStatus(error ? "Could not send request: " + error.message : "Request sent. Check the SIM Host iPhone.");
+});
+
+$("approve").addEventListener("click", () => {
+  if (!pending) return;
+  // This is a user-initiated action. iOS presents the Phone app; user confirms the call.
+  window.location.href = "tel:" + encodeURIComponent(pending);
+});
+$("reject").addEventListener("click", () => {
+  pending = null;
+  $("incomingInfo").textContent = "Request rejected.";
+  $("incomingNumber").textContent = "";
+  $("approve").classList.add("hidden");
+  $("reject").classList.add("hidden");
+  setStatus("Incoming request rejected.");
+});
+
+if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
+  window.addEventListener("load", () => navigator.serviceWorker.register("./service-worker.js").catch(() => {}));
+}
+</script>
+</body>
+</html>
